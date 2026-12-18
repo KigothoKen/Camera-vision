@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Camera Vision</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#e8ecef;--ink:#16252d;--mute:#5d6e77;--card:#f7f9fa;--line:#c9d2d7;--go:#0b6e5f}
+@media(prefers-color-scheme:dark){:root{--bg:#10191e;--ink:#e6eef1;--mute:#8fa2ab;--card:#18242b;--line:#2b3b44;--go:#3cc9ae}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:920px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:1.6rem;margin:0 0 4px;letter-spacing:-.01em}
+p.sub{margin:0 0 16px;color:var(--mute);max-width:60ch}
+.stage{position:relative;background:#000;border-radius:6px;overflow:hidden;aspect-ratio:4/3;border:1px solid var(--line)}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.msg{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:#cfd8dc}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+button{font:inherit;padding:10px 16px;border-radius:4px;border:1px solid var(--ink);background:var(--card);color:var(--ink);cursor:pointer}
+button.primary{background:var(--go);border-color:var(--go);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+.stats{color:var(--mute);font-size:.9rem;margin-left:auto;align-self:center}
+ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
+li{display:flex;justify-content:space-between;gap:8px;background:var(--card);border:1px solid var(--line);border-left-width:6px;border-radius:4px;padding:8px 12px}
+li b{font-variant-numeric:tabular-nums}
+.empty{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Camera Vision</h1>
+  <p class="sub">Point your camera at things and the page names what it sees. The AI model (COCO-SSD) is free and runs in your browser, so no video is uploaded anywhere.</p>
+
+  <div class="stage">
+    <video id="v" playsinline muted></video>
+    <canvas id="c"></canvas>
+    <div class="msg" id="msg">Press Start camera to begin.</div>
+  </div>
+
+  <div class="bar">
+    <button class="primary" id="start">Start camera</button>
+    <button id="flip" disabled>Switch camera</button>
+    <button id="stop" disabled>Stop</button>
+    <span class="stats" id="stats"></span>
+  </div>
+
+  <ul id="list"><li class="empty" style="border-left-width:1px">Nothing detected yet.</li></ul>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), c = $('c'), ctx = c.getContext('2d');
+let model, stream, running = false, facing = 'environment';
+let lastT = performance.now(), fps = 0;
+
+const hue = s => { let h = 0; for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) % 360; return h; };
+const color = s => `hsl(${hue(s)} 85% 55%)`;
+const say = t => { $('msg').textContent = t; $('msg').style.display = t ? 'grid' : 'none'; };
+
+async function loadModel() {
+  if (model) return;
+  say('Loading the AI model (about 5 MB, first time only)…');
+  if (typeof cocoSsd === 'undefined') throw new Error('The AI library could not load. Check your internet connection.');
+  model = await cocoSsd.load();
+}
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false
+  });
+  v.srcObject = stream;
+  await v.play();
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  v.parentElement.style.aspectRatio = v.videoWidth + '/' + v.videoHeight;
+}
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    if (!navigator.mediaDevices) throw new Error('Camera access needs HTTPS or localhost. Open this page from a secure address.');
+    await loadModel();
+    say('Waiting for camera permission…');
+    await openCamera();
+    say('');
+    running = true;
+    $('flip').disabled = $('stop').disabled = false;
+    loop();
+  } catch (e) {
+    say(e.name === 'NotAllowedError' ? 'Camera blocked. Allow camera access in your browser’s site settings, then press Start camera.' : e.message);
+    $('start').disabled = false;
+  }
+}
+
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  ctx.clearRect(0, 0, c.width, c.height);
+  $('start').disabled = false; $('flip').disabled = $('stop').disabled = true;
+  $('stats').textContent = '';
+  say('Camera stopped.');
+}
+
+async function loop() {
+  if (!running) return;
+  const preds = await model.detect(v, 20, 0.5);
+  ctx.clearRect(0, 0, c.width, c.height);
+  const lw = Math.max(2, c.width / 320), fs = Math.max(14, c.width / 45);
+  ctx.font = `600 ${fs}px system-ui, sans-serif`; ctx.textBaseline = 'top';
+  for (const p of preds) {
+    const [x, y, w, h] = p.bbox, col = color(p.class);
+    const label = `${p.class} ${Math.round(p.score * 100)}%`;
+    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.strokeRect(x, y, w, h);
+    const tw = ctx.measureText(label).width + 10, ty = y - fs - 6 < 0 ? y : y - fs - 6;
+    ctx.fillStyle = col; ctx.fillRect(x, ty, tw, fs + 6);
+    ctx.fillStyle = '#000'; ctx.fillText(label, x + 5, ty + 3);
+  }
+  render(preds);
+  const now = performance.now();
+  fps = fps * .9 + (1000 / (now - lastT)) * .1; lastT = now;
+  $('stats').textContent = fps.toFixed(0) + ' fps';
+  requestAnimationFrame(loop);
+}
+
+function render(preds) {
+  const n = {};
+  preds.forEach(p => n[p.class] = (n[p.class] || 0) + 1);
+  const rows = Object.entries(n).sort((a, b) => b[1] - a[1]);
+  $('list').innerHTML = rows.length
+    ? rows.map(([k, q]) => `<li style="border-left-color:${color(k)}"><span>${k}</span><b>${q}</b></li>`).join('')
+    : '<li class="empty" style="border-left-width:1px">Nothing detected yet.</li>';
+}
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('flip').onclick = async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  try { await openCamera(); } catch (e) { say('Could not switch cameras: ' + e.message); }
+};
+</script>
+</body>
+</html>
